@@ -1,0 +1,403 @@
+Notes and reminders
+
+The re-entry target equals the other short leg’s current premium at that minute. If the other short doesn’t exist (e.g., it got closed the same minute) we fall back to 40.
+We close the hedge with the short and open a new hedge immediately with the re-entry.
+Profit/charges math in trades.csv:
+sell_price/buy_price are the executed prices (with slippage).
+profit is computed from raw prices (without slippage) so “charges_slippages = fees + slippage_cost” and “pat = profit − charges_slippages.” This way, the line item explicitly shows slippage cost. If you prefer profit to reflect executed prices, say the word and I’ll flip it.
+Spot is optional here; we are not enforcing OTM = True. If you ever need OTM-only selection, set require_otm=True and provide spot_df.
+Strategy-agnostic: To add a new strategy, create a class with the same three methods (build_initial_orders, check_leg_targets_and_reentries, should_flatten_week), then pass it to Engine(strategy=YourStrategy(...)).
+Open item to confirm
+NIFTY Weekly Iron Condor Backtester (Event-Driven) —
+A reusable, event-driven Python backtester for NIFTY weekly iron condors with:
+
+Entry Friday 09:30
+Hedges ±300 points
+Per-leg 50% profit exits
+Immediate re-entry on the same side using the other short leg’s current premium
+Weekly equity stop at 252000 or time exit Thu 15:15
+Equity baseline resets to 260000 weekly
+Realistic costs: slippage 0.03%, STT, Stamp Duty, Transaction charges
+Appends every round-trip to trades.csv
+This README explains:
+
+Strategy workflow and code structure
+Every config variable and function (name + purpose)
+How to modify/extend for other strategies
+Data requirements
+How to run and how results are saved
+Where to add metrics
+Note: No timezone handling (tz-naive). Uses options data only (spot is optional and disabled by default).
+
+Project layout
+
+backtester/
+README.md ← this file
+requirements.txt
+src/
+config_and_types.py
+fees_and_slippage.py
+market_and_utils.py
+portfolio.py
+strategy_iron_condor.py
+engine.py
+analytics.py
+run_backtest.py
+data/
+options_minute.csv
+spot_minute.csv (optional; not required for this strategy)
+outputs/
+trades.csv (auto-appended)
+reports/ (optional for your metrics exports)
+Strategy rules implemented
+
+Instrument: NIFTY weekly options (same-week expiry for all contracts).
+Entry:
+When: Friday at 09:30:00
+What: Sell CE and PE whose premiums are closest to 40 at that minute; buy hedges exactly 300 points away (CE hedge above, PE hedge below).
+Per-leg profit exit:
+If a short leg’s price halves (e.g., 40 → 20) within a minute:
+Close the short and its hedge immediately (same minute).
+Re-enter a new short on the same side at a strike whose premium ≈ the other short leg’s current premium at that timestamp; buy a new hedge at ±300.
+Weekly stop/time exit:
+Flatten all when:
+Equity <= 252000 (start 260000 − 8000), or
+Thursday 15:15:00
+Weekly equity baseline resets to 260000 for the next week.
+Re-entry: Unlimited until stop conditions or time exit.
+No timezone logic; timestamps are used as-is.
+Fill selection and anti-lookahead
+
+Strike selection uses that minute’s chain “close” by default (configurable).
+Fills use that same minute’s “open”.
+Target exits use conservative in-bar logic:
+If bar.open <= target → fill at open
+Else if bar.low <= target → fill at target
+Else no exit this minute
+Costs and slippage
+
+Slippage: 0.03% (0.0003) applied to every order
+STT: 0.0005 on sells
+Stamp Duty: 0.0005 on buys
+Transaction Charges: 0.00015 on both buys and sells
+Charges are applied on “premium value = price × lot_size × lots”
+Data requirements
+
+data/options_minute.csv columns (required):
+datetime (e.g., 2024-05-31 09:30:00)
+expiry (e.g., 2024-06-06)
+strike (int)
+option_type (CE or PE)
+open, high, low, close (floats)
+data/spot_minute.csv (optional; not used in this strategy):
+datetime, close
+Notes
+
+All rows must belong to a valid weekly expiry series.
+For best results, full market-hour 1-minute bars.
+If some minute is missing for a specific contract, that order at that time will be skipped gracefully.
+Install and run
+
+Install
+Python 3.10+
+pip install -r requirements.txt
+requirements.txt
+
+pandas>=2
+numpy>=1.24
+Prepare data
+Place options_minute.csv (and optionally spot_minute.csv) in data/
+Configure and run
+Edit src/run_backtest.py if needed, then run:
+python -m src.run_backtest
+Output trades.csv will be appended under outputs/trades.csv
+Workflow (event-driven)
+
+Iterate every minute from your spot timeline (or options timestamps if you prefer).
+At each minute:
+Mark-to-market all open positions using close prices (for equity checks).
+Entry block (runs once per week): Friday 09:30 opens short CE/PE and buys hedges.
+Target block (every minute):
+If a short leg’s 50% profit target is hit, close the short + hedge.
+Immediately re-enter that side using the other short’s current premium as the new target premium; buy new hedge.
+Weekly stop/time block:
+If equity <= 252000 or time >= Thu 15:15: flatten all, finalize week, append trades.csv, reset for next week.
+Outputs: trades.csv
+
+Written under outputs/trades.csv (append-only)
+Columns:
+week_start: Friday 09:30 timestamp
+week_end: exit time (weekly stop or Thu 15:15)
+contract: "<expiry>_<strike><type>" (e.g., 2024-06-06_24000PE)
+sell_price: executed sell price for this round-trip
+sell_date: timestamp of sell fill
+buy_price: executed buy price for this round-trip
+buy_date: timestamp of buy fill
+profit: raw P&L in premium terms (uses raw prices without slippage)
+charges_slippages: total fees + slippage cost for this round-trip
+pat: profit after transaction costs (profit − charges_slippages)
+Notes:
+
+profit is computed using raw prices (no slippage) so charges_slippages shows the full cost impact cleanly.
+target exits include exit slippage; week-end exits by default do not (see “Include exit slippage at week-end” in Tweaks).
+Configuration reference (src/config_and_types.py)
+
+Class: BacktestConfig
+
+lot_size: int
+NIFTY option lot size (default 50; confirm with your data period)
+strike_step: int
+Strike increment (50)
+target_premium: float
+Base target premium for initial entry selection (40.0)
+hedge_gap: int
+Distance in points for hedge strikes (300)
+entry_weekday: int
+Day of week to enter (Friday=4; Monday=0)
+entry_time: str
+Entry time HH:MM:SS (“09:30:00”)
+exit_weekday: int
+Day of week for time-based exit (Thursday=3)
+exit_time: str
+Time for time-based exit (“15:15:00”)
+weekly_start_equity: float
+Weekly baseline (260000)
+weekly_max_loss: float
+Weekly loss limit (8000) → stop at equity <= 252000
+reentry_enabled: bool
+Allow unlimited re-entries (True)
+reentry_fill_same_bar: bool
+Re-enter in the same minute (True)
+selection_field: str
+Strike selection field (“close” or “open”)
+require_otm: bool
+Require OTM strikes (False by default; set True only if using spot)
+slippage_frac: float
+0.0003 for 0.03% slippage
+fees_fn: Callable
+fees_fn(action, premium_value, lots) → total charges
+Class: Instrument
+
+expiry: pd.Timestamp
+strike: int
+option_type: str ('CE'|'PE')
+Class: Position
+
+pos_id: str
+instrument: Instrument
+side: str ('short'|'long')
+lots: int
+entry_time: pd.Timestamp
+entry_action: str ('sell' for shorts, 'buy' for longs)
+entry_price: float (executed price incl. slippage)
+raw_entry_price: float (price before slippage)
+target_price: Optional[float] = 50% for shorts; None for longs
+fees_accum: float (entry fees)
+slip_cost_accum: float (entry slippage cost)
+Fees and slippage (src/fees_and_slippage.py)
+
+Functions
+
+apply_slippage_frac(price: float, frac: float, action: str) -> float
+Applies slippage to price. frac = 0.0003 is 0.03%.
+buy: price × (1 + frac), sell: price × (1 − frac)
+slippage_cost(raw_px: float, slipped_px: float, qty: int) -> float
+Positive cost amount due to slippage (in premium currency).
+make_nse_option_fees(stt_rate=0.0005, stamp_rate=0.0005, txn_rate=0.00015, brokerage_per_order=0.0, gst_rate=0.0)
+Returns fees_fn(action, premium_value, lots).
+Rules implemented per your spec:
+STT on sell only
+Stamp duty on buy only
+Transaction charges on both
+Brokerage/GST default 0; add if needed
+Market and utilities (src/market_and_utils.py)
+
+Functions
+
+to_datetime(date_col, time_col=None) -> pd.Series[datetime64]
+Helper to combine date and time strings if needed.
+next_expiry(cur_dt, expiries) -> pd.Timestamp | None
+Nearest expiry on or after current date.
+choose_strike_by_target_premium(chain, target_premium, selection_field='close', require_otm=False, spot_px=None, opt_type=None) -> (strike, chosen_px) | None
+Picks the strike whose selected field is closest to target_premium.
+OTM filtering optional (off by default).
+conservative_target_fill_for_short(bar, target_px) -> float | None
+Returns a conservative achievable fill for short’s target (open or target if low <= target).
+Class: OptionMarket
+
+init(opt_df)
+Expects columns: ['expiry','option_type','datetime','strike','open','high','low','close']
+Internally indexed by ['expiry','option_type','datetime','strike']
+Exposes self.expiries
+chain(expiry, dt, opt_type) -> DataFrame
+Snapshot of the minute (index=strike; columns=OHLC)
+bar(expiry, strike, opt_type, dt) -> Series | None
+The minute bar for an instrument
+Portfolio (src/portfolio.py)
+
+Class: Portfolio
+
+positions: Dict[pos_id -> Position]
+last_prices: Dict[(expiry, strike, type) -> price]
+realized_pnl: float
+Methods:
+new_pos_id() -> str
+add_position(pos: Position) -> None
+close_position(pos_id, fill_price, fill_time, reason, exit_fees) -> Position
+Updates realized_pnl by adding gross_pnl − (entry_fees + exit_fees)
+mark_price(instrument, px) -> None
+unrealized_pnl() -> float
+equity(weekly_start_equity) -> float
+flatten_all(market, now, reason) -> List[(Position, exit_px, exit_fees)]
+Closes everything at this minute’s open and returns details for logging
+Strategy (src/strategy_iron_condor.py)
+
+Class: IronCondorStrategy
+
+current_week_expiry: Optional[pd.Timestamp]
+week_started_at: Optional[pd.Timestamp]
+Methods
+
+is_entry_time(now) -> bool
+True on Friday 09:30:00
+is_week_exit_time(now) -> bool
+True on Thursday at/after 15:15:00
+get_next_expiry(now) -> pd.Timestamp | None
+build_initial_orders(now) -> List[(action: 'buy'|'sell', Instrument)]
+Sell CE ~40, Sell PE ~40, Buy CE hedge (+300), Buy PE hedge (−300)
+All instruments use the same current_week_expiry
+check_leg_targets_and_reentries(now, portfolio) -> List[(action, Instrument, optional_target_for_exit)]
+For each short that hit 50% target this minute:
+('buy', short, target_price) to close short
+('sell', hedge, None) to close matching hedge (if open)
+Re-enter: determine new target premium = other short leg’s current premium; then:
+('sell', new_short, None)
+('buy', new_hedge, None)
+should_flatten_week(now, equity_now, weekly_start_equity) -> bool
+True if equity <= 252000 or Thu 15:15 reached
+Engine (src/engine.py)
+
+Class: Engine
+
+cfg: BacktestConfig
+market: OptionMarket
+spot_df: DataFrame (used for timeline; can also construct from options timestamps)
+strategy: IronCondorStrategy (pluggable)
+portfolio: Portfolio
+trades_log: List[dict] (every fill)
+current_week_trades: List[dict] (round-trips to be written to CSV)
+output_csv_path: str (default outputs/trades.csv)
+Key methods
+
+timeline() -> List[pd.Timestamp]
+Unique sorted timestamps from spot_df
+_qty(lots) -> int
+Converts lots to contracts (lots × cfg.lot_size)
+_fill_open(now, action, inst, lots=1) -> Position | None
+Fills an opening order at bar.open with slippage, computes entry fees and slippage cost; logs fill and stores Position
+_fill_close(now, action, inst, reason='close') -> dict | None
+Finds matching open position, computes conservative exit (incl. slippage for target exits), exit fees, slippage cost, and appends a round-trip row into current_week_trades
+run() -> DataFrame
+Event loop:
+MTM mark
+Friday 09:30 entry
+Per-minute target exits + same-bar re-entries
+Weekly stop/time exit → flatten, finalize week, write to CSV, reset state
+_finalize_and_write_week(week_end_time)
+Sets week_end for all current_week_trades and appends to CSV
+Analytics (src/analytics.py)
+
+compute_metrics(trades_csv_path) -> DataFrame
+Reads outputs/trades.csv and returns summary:
+total_trades, gross_profit_raw, charges_slippages, net_pat, max_drawdown_pat, weeks_traded, avg_weekly_pat, win_rate_trades
+How to edit/modify
+
+Common knobs (no code changes)
+
+Change entry/exit times or weekdays:
+BacktestConfig.entry_weekday/entry_time and exit_weekday/exit_time
+Change target premium:
+BacktestConfig.target_premium (used only if “other leg premium” not available)
+Change hedge distance:
+BacktestConfig.hedge_gap
+Enforce OTM-only selection:
+BacktestConfig.require_otm = True, and pass spot_df to Engine
+Change strike selection field:
+BacktestConfig.selection_field = 'open' or 'close'
+Change lot size:
+BacktestConfig.lot_size
+Costs and slippage:
+In run_backtest.py set fees_fn = make_nse_option_fees(...) with your rates
+BacktestConfig.slippage_frac = 0.0003
+Tweaks (small code edits)
+
+Include exit slippage for week-end flatten:
+In portfolio.flatten_all, apply slippage to exit price using apply_slippage_frac before computing exit_fees; or call Engine._fill_close for each leg instead of closing inside Portfolio.
+Dynamic position sizing (by margin):
+Before placing initial orders and re-entries, compute how many condors fit into 260000 margin and loop for N lots.
+Switch re-entry target logic:
+In strategy_iron_condor.check_leg_targets_and_reentries: replace target_prem = other_leg_price with a fixed value or a function of time/VIX.
+Add a new strategy
+
+Create src/strategy_your_strategy.py with a class exposing:
+build_initial_orders(now) -> List[(action, Instrument)]
+your_per_minute_checks(now, portfolio) -> List[(action, Instrument, optional_target_px)]
+should_flatten_week(now, equity, weekly_start_equity) -> bool
+Swap into engine:
+from strategy_your_strategy import YourStrategy
+engine = Engine(cfg, market, spot_df, strategy=YourStrategy(cfg, market, spot_df))
+Run script (src/run_backtest.py)
+
+What it does
+
+Loads CSVs from ./data
+Constructs fees function and BacktestConfig
+Builds OptionMarket and Engine
+Runs the backtest and writes outputs/trades.csv
+Optionally prints metrics
+Key variables you’ll edit
+
+input files: data/options_minute.csv (and optional spot)
+cfg parameters: lot_size, hedge_gap, times, loss limit, slippage, etc.
+output_csv_path: outputs/trades.csv
+Example config values used (matching your spec)
+
+slippage_frac = 0.0003 (0.03%)
+stt_rate = 0.0005 (sell)
+stamp_rate = 0.0005 (buy)
+txn_rate = 0.00015 (both)
+entry: Friday 09:30; exit: Thursday 15:15
+weekly_start_equity = 260000; stop at 252000
+FAQ / Doubts answered
+
+Why spot? Do I need it?
+You don’t. Since strike selection is “nearest to a target premium,” you can select purely from the chain’s prices without spot. OTM filtering is optional and off by default.
+How do I use it for another strategy?
+The engine is strategy-agnostic. Implement a new Strategy class with the same interface (see “Add a new strategy”), then pass it to Engine(strategy=...).
+Timezones?
+None. All timestamps are used as-is (tz-naive).
+Same week expiry?
+Enforced by design. All instruments are selected from the same current_week_expiry.
+Where to add performance metrics?
+Use src/analytics.py (compute_metrics). You can add more metrics (Sharpe on weekly PAT, edge by weekday, re-entry counts, etc.) here.
+Appendix: P&L math
+
+Definitions
+
+qty = lots × lot_size
+premium_value = price × qty
+Per round-trip
+
+profit (raw) = difference between raw entry and raw exit × qty
+Short: (raw_entry − raw_exit) × qty
+Long: (raw_exit − raw_entry) × qty
+charges_slippages = entry_fees + exit_fees + entry_slippage_cost [+ exit_slippage_cost if included]
+entry_slippage_cost = |slipped_entry − raw_entry| × qty
+exit_slippage_cost (included for target exits; optional for week-end exits)
+pat = profit − charges_slippages
+Quality checks and tips
+
+If you rerun the same period, delete outputs/trades.csv first to avoid double-appends.
+Verify your “strike_step” and “lot_size” match the period.
+If an order can’t find a bar at a timestamp, it’s skipped; check data continuity.
+Holidays/early-closures: the engine uses the timestamps in your data; if Thursday is a holiday but the weekly expiry is Wednesday, ensure your data has that expiry date, and you can adjust exit_weekday/time or add a “exit at actual expiry” condition.
